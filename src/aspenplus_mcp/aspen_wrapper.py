@@ -9,6 +9,9 @@ import os
 
 logger = logging.getLogger(__name__)
 
+# Class attribute of the vendored aspen_interface.Simulation holding its COM document
+_CLASS_DOC = "AspenSimulation"
+
 
 @contextmanager
 def _isolated_vendored_call() -> Iterator[None]:
@@ -110,6 +113,10 @@ class AspenPlusWrapper:
             use_enhanced = False
 
         if use_enhanced and self._is_windows and self.win32com:
+            if self.aspen is not None and self.simulation is None:
+                # A basic-mode document is open; it would otherwise be orphaned (and keep
+                # an AspenPlus.exe process and a license alive) once self.aspen is replaced
+                self.close()
             try:
                 working_dir = os.path.dirname(os.path.abspath(filepath))
                 filename = os.path.basename(filepath)
@@ -117,6 +124,13 @@ class AspenPlusWrapper:
                     # Importing creates the COM dispatch (class attribute), so it is isolated too
                     from .aspen_interface import Simulation
 
+                    if _CLASS_DOC in vars(Simulation) and Simulation.AspenSimulation is None:
+                        # Released by close(): the library creates its document only once,
+                        # at import, so give it a fresh one (reusing the closed document
+                        # fails with "Unable to open file")
+                        Simulation.AspenSimulation = self.win32com.gencache.EnsureDispatch(
+                            "Apwn.Document"
+                        )
                     self.simulation = Simulation(
                         AspenFileName=filename, WorkingDirectoryPath=working_dir, VISIBILITY=False
                     )
@@ -157,6 +171,12 @@ class AspenPlusWrapper:
             except Exception as e:
                 logger.error(f"Error closing Aspen Plus: {e}")
             finally:
+                simulation_class = type(self.simulation)
+                if _CLASS_DOC in vars(simulation_class):
+                    # The library keeps its COM document on the class; drop that last
+                    # reference so AspenPlus.exe can exit (and free its license).
+                    # open_file() creates a fresh document for the next enhanced open.
+                    simulation_class.AspenSimulation = None
                 self.simulation = None
                 # self.aspen is the library's document in enhanced mode - already closed
                 self.aspen = None
@@ -202,6 +222,17 @@ class AspenPlusWrapper:
             logger.error(f"Simulation failed: {e}")
             raise
 
+    def _find_node(self, path: str) -> Any:
+        """FindNode returns None for an unknown path; turn that into a clear error
+        (instead of "'NoneType' object has no attribute 'Value'")."""
+        node = self.aspen.Tree.FindNode(path)
+        if node is None:
+            raise LookupError(
+                f"Node path not found: {path}. Check block/stream names and the path "
+                "(e.g. \\Data\\Streams\\<name>\\Output\\TEMP_OUT\\MIXED)"
+            )
+        return node
+
     def get_value(self, path: str) -> Any:
         """
         Get a value from the simulation using a node path.
@@ -216,8 +247,7 @@ class AspenPlusWrapper:
             raise RuntimeError("No Aspen Plus file is open")
 
         try:
-            node = self.aspen.Tree.FindNode(path)
-            return node.Value
+            return self._find_node(path).Value
         except Exception as e:
             logger.error(f"Failed to get value at {path}: {e}")
             raise
@@ -237,7 +267,7 @@ class AspenPlusWrapper:
             raise RuntimeError("No Aspen Plus file is open")
 
         try:
-            node = self.aspen.Tree.FindNode(path)
+            node = self._find_node(path)
             node.Value = value
             logger.info(f"Set value at {path} to {value}")
             return True

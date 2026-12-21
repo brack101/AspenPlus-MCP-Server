@@ -338,3 +338,117 @@ def test_enhanced_open_without_pywin32_raises_instead_of_silent_success(fake_lib
         w.open_file(sim_file, use_enhanced=True)
 
     assert w.is_loaded is False
+
+
+# --- Vendored class-level COM document (regression tests, found on Aspen Plus V14) ---
+
+
+@pytest.fixture
+def class_doc_library(monkeypatch):
+    """Like the real library: ONE COM document stored on the class, created at import."""
+    created: list[FakeArchiveDocument] = []
+
+    class ClassDocSimulation(FakeSimulation):
+        AspenSimulation = FakeArchiveDocument()
+
+        def __init__(self, AspenFileName, WorkingDirectoryPath, VISIBILITY=True):
+            print("noise")
+            os.chdir(WorkingDirectoryPath)
+            self.calls = []
+            if self.AspenSimulation.closed:
+                # what Aspen does when the closed document is reused
+                raise RuntimeError("Unable to open file.")
+            self.AspenSimulation.InitFromArchive2(os.path.abspath(AspenFileName))
+
+    def ensure_dispatch(name):
+        doc = FakeArchiveDocument()
+        created.append(doc)
+        return doc
+
+    module = types.ModuleType("aspenplus_mcp.aspen_interface")
+    module.Simulation = ClassDocSimulation
+    monkeypatch.setitem(sys.modules, "aspenplus_mcp.aspen_interface", module)
+    gencache = types.SimpleNamespace(EnsureDispatch=ensure_dispatch)
+    return types.SimpleNamespace(cls=ClassDocSimulation, created=created, gencache=gencache)
+
+
+@pytest.fixture
+def class_doc_wrapper(class_doc_library) -> AspenPlusWrapper:
+    w = AspenPlusWrapper()
+    w._is_windows = True
+    w.win32com = types.SimpleNamespace(
+        Dispatch=lambda name: FakeArchiveDocument(), gencache=class_doc_library.gencache
+    )
+    return w
+
+
+def test_close_releases_class_level_document(class_doc_wrapper, class_doc_library, sim_file):
+    first_doc = class_doc_library.cls.AspenSimulation
+    class_doc_wrapper.open_file(sim_file, use_enhanced=True)
+
+    class_doc_wrapper.close()
+
+    assert first_doc.closed is True
+    assert class_doc_library.cls.AspenSimulation is None  # last reference dropped
+
+
+def test_enhanced_reopen_after_close_uses_fresh_document(
+    class_doc_wrapper, class_doc_library, sim_file
+):
+    """Reopening in enhanced mode used to reuse the closed class-level document and
+    fail with "Unable to open file", falling back to basic mode."""
+    class_doc_wrapper.open_file(sim_file, use_enhanced=True)
+    class_doc_wrapper.close()
+
+    class_doc_wrapper.open_file(sim_file, use_enhanced=True)
+
+    assert class_doc_wrapper.mode == "enhanced"
+    assert class_doc_wrapper.enhanced_fallback_reason is None
+    [fresh] = class_doc_library.created
+    assert class_doc_wrapper.aspen is fresh
+    assert fresh.opened == [sim_file]
+
+
+def test_first_enhanced_open_keeps_import_time_document(
+    class_doc_wrapper, class_doc_library, sim_file
+):
+    first_doc = class_doc_library.cls.AspenSimulation
+
+    class_doc_wrapper.open_file(sim_file, use_enhanced=True)
+
+    assert class_doc_wrapper.aspen is first_doc
+    assert class_doc_library.created == []
+
+
+def test_enhanced_open_closes_open_basic_document(class_doc_wrapper, sim_file):
+    """An open basic-mode document must be closed, not orphaned (it keeps
+    AspenPlus.exe and a license alive)."""
+    class_doc_wrapper.open_file(sim_file)
+    basic_doc = class_doc_wrapper.aspen
+
+    class_doc_wrapper.open_file(sim_file, use_enhanced=True)
+
+    assert basic_doc.closed is True
+    assert class_doc_wrapper.mode == "enhanced"
+
+
+# --- Clear errors for unknown node paths -----------------------------------
+
+
+class NoneTree(FakeTree):
+    def FindNode(self, path: str):
+        return None  # what Aspen returns for an unknown path
+
+
+@pytest.mark.parametrize("method, args", [("get_value", ()), ("set_value", (1.0,))])
+def test_unknown_node_path_gives_clear_error(wrapper, sim_file, method, args):
+    doc = basic_capable(wrapper)
+    wrapper.open_file(sim_file)
+    doc.Tree = NoneTree()
+    path = "\\Data\\Streams\\NOPE\\Output\\X"
+
+    with pytest.raises(LookupError) as exc:
+        getattr(wrapper, method)(path, *args)
+
+    assert str(exc.value).startswith(f"Node path not found: {path}.")
+    assert "NoneType" not in str(exc.value)
