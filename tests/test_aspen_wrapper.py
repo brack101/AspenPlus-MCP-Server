@@ -452,3 +452,78 @@ def test_unknown_node_path_gives_clear_error(wrapper, sim_file, method, args):
 
     assert str(exc.value).startswith(f"Node path not found: {path}.")
     assert "NoneType" not in str(exc.value)
+
+
+# --- connect_stream: clear errors for unknown block/port --------------------
+
+
+class DictTree:
+    """Tree with only the given node paths; FindNode returns None otherwise (like Aspen)."""
+
+    def __init__(self, *paths: str) -> None:
+        self.paths = set(paths)
+
+    def FindNode(self, path: str):
+        if path not in self.paths:
+            return None
+        prefix = path + "\\"
+        kids = sorted({p[len(prefix) :].split("\\")[0] for p in self.paths if p.startswith(prefix)})
+        return types.SimpleNamespace(Elements=[types.SimpleNamespace(Name=k) for k in kids])
+
+
+MIXER_TREE = (
+    "\\Data\\Blocks\\M1",
+    "\\Data\\Blocks\\M1\\Ports",
+    "\\Data\\Blocks\\M1\\Ports\\F(IN)",
+    "\\Data\\Blocks\\M1\\Ports\\P(OUT)",
+)
+
+
+def test_connect_stream_unknown_port_lists_available_ports(opened):
+    opened.aspen.Tree = DictTree(*MIXER_TREE)
+
+    with pytest.raises(LookupError) as exc:
+        opened.connect_stream("M1", "S1", "IN1")
+
+    assert str(exc.value) == "Port not found on block M1: IN1. Available ports: F(IN), P(OUT)"
+    assert opened.simulation.calls == []  # library not called
+
+
+def test_connect_stream_unknown_block(opened):
+    opened.aspen.Tree = DictTree(*MIXER_TREE)
+
+    with pytest.raises(LookupError, match="Block not found: NOPE"):
+        opened.connect_stream("NOPE", "S1", "F(IN)")
+
+
+def test_connect_stream_valid_port_calls_library(opened):
+    opened.aspen.Tree = DictTree(*MIXER_TREE)
+
+    assert opened.connect_stream("M1", "S1", "F(IN)") is True
+    assert opened.simulation.calls == [("StreamConnect", ("M1", "S1", "F(IN)"))]
+
+
+# --- close frees documents held only by reference cycles -------------------
+
+
+def test_close_frees_document_kept_alive_by_reference_cycle(
+    class_doc_wrapper, class_doc_library, sim_file
+):
+    """E.g. a traceback from a failed tool call can hold COM objects of the document
+    in a reference cycle; close() must not leave AspenPlus.exe waiting for the next
+    automatic GC run."""
+    import gc
+    import weakref
+
+    class_doc_wrapper.open_file(sim_file, use_enhanced=True)
+    doc_ref = weakref.ref(class_doc_wrapper.aspen)
+    cycle: dict = {"doc": class_doc_wrapper.aspen}
+    cycle["self"] = cycle  # unreachable once `cycle` is deleted, freed only by gc
+    del cycle
+
+    gc.disable()
+    try:
+        class_doc_wrapper.close()
+        assert doc_ref() is None
+    finally:
+        gc.enable()

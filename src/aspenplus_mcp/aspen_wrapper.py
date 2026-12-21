@@ -1,5 +1,6 @@
 """Wrapper for Aspen Plus COM interface."""
 
+import gc
 import logging
 from collections.abc import Iterator
 from contextlib import contextmanager, redirect_stdout
@@ -180,6 +181,10 @@ class AspenPlusWrapper:
                 self.simulation = None
                 # self.aspen is the library's document in enhanced mode - already closed
                 self.aspen = None
+                # Exceptions from earlier tool calls (e.g. a failed connect_stream) can keep
+                # COM objects of this document alive in reference cycles; collect them now
+                # so AspenPlus.exe can exit instead of waiting for the next GC run
+                gc.collect()
 
         if self.aspen:
             try:
@@ -189,6 +194,7 @@ class AspenPlusWrapper:
                 logger.error(f"Error closing Aspen Plus: {e}")
             finally:
                 self.aspen = None
+                gc.collect()
 
         self._current_file = None
         self._working_directory = None
@@ -238,7 +244,7 @@ class AspenPlusWrapper:
         Get a value from the simulation using a node path.
 
         Args:
-            path: Node path (e.g., r"\\Data\\Streams\\S1\\Output\\TEMP_OUT\\MIXED\\MIXED")
+            path: Node path (e.g., r"\\Data\\Streams\\S1\\Output\\TEMP_OUT\\MIXED")
 
         Returns:
             Value at the specified path
@@ -353,6 +359,20 @@ class AspenPlusWrapper:
             logger.error(f"Failed to place stream: {e}")
             raise
 
+    def _check_port(self, block_name: str, port_name: str) -> None:
+        """Clear errors for an unknown block or port, listing the block's ports
+        (the library would fail with "'NoneType' object has no attribute 'Elements'")."""
+        tree = self.aspen.Tree
+        if tree.FindNode(f"\\Data\\Blocks\\{block_name}") is None:
+            raise LookupError(f"Block not found: {block_name}")
+        if tree.FindNode(f"\\Data\\Blocks\\{block_name}\\Ports\\{port_name}") is None:
+            ports = tree.FindNode(f"\\Data\\Blocks\\{block_name}\\Ports")
+            names = [] if ports is None else [e.Name for e in ports.Elements]
+            raise LookupError(
+                f"Port not found on block {block_name}: {port_name}. "
+                f"Available ports: {', '.join(names) if names else '(none listed)'}"
+            )
+
     def connect_stream(self, block_name: str, stream_name: str, port_name: str) -> bool:
         """
         Connect a stream to a block port (enhanced interface only).
@@ -368,6 +388,7 @@ class AspenPlusWrapper:
         if not self.simulation:
             raise RuntimeError("Enhanced interface not available. Open file with use_enhanced=True")
 
+        self._check_port(block_name, port_name)
         try:
             with _isolated_vendored_call():
                 self.simulation.StreamConnect(block_name, stream_name, port_name)

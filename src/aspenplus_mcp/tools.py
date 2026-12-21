@@ -70,9 +70,7 @@ def register_tools(mcp: MCPServer, aspen: AspenPlusWrapper) -> None:
     async def get_value(
         path: Annotated[
             str,
-            Field(
-                description="Node path (e.g., \\Data\\Streams\\S1\\Output\\TEMP_OUT\\MIXED\\MIXED)"
-            ),
+            Field(description="Node path (e.g., \\Data\\Streams\\S1\\Output\\TEMP_OUT\\MIXED)"),
         ],
     ) -> str:
         """Get a value from the simulation using a node path"""
@@ -100,7 +98,10 @@ def register_tools(mcp: MCPServer, aspen: AspenPlusWrapper) -> None:
         equipment_type: Annotated[
             str,
             Field(
-                description="Type of equipment (Mixer, Heater, Flash2, Radfrac, DSTWU, RPLUG, RCSTR, RYIELD)"
+                description=(
+                    "Aspen Plus model type, case-insensitive (e.g. Mixer, Heater, Flash2,"
+                    " RadFrac, DSTWU, RPlug, RCSTR, RYield, FSplit)"
+                )
             ),
         ],
     ) -> str:
@@ -131,7 +132,15 @@ def register_tools(mcp: MCPServer, aspen: AspenPlusWrapper) -> None:
     async def connect_stream(
         block_name: Annotated[str, Field(description="Name of the block")],
         stream_name: Annotated[str, Field(description="Name of the stream")],
-        port_name: Annotated[str, Field(description="Name of the port on the block")],
+        port_name: Annotated[
+            str,
+            Field(
+                description=(
+                    "Name of the port on the block (e.g. F(IN) for a Mixer inlet);"
+                    " if it is wrong, the error lists the block's ports"
+                )
+            ),
+        ],
     ) -> str:
         """Connect a stream to a block port (requires enhanced interface)"""
         _call("connect_stream", aspen.connect_stream, block_name, stream_name, port_name)
