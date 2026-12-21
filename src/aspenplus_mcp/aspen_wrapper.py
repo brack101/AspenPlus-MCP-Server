@@ -39,6 +39,8 @@ class AspenPlusWrapper:
         self._is_windows = sys.platform == "win32"
         self._current_file = None
         self._working_directory = None
+        # Why the last open_file(use_enhanced=True) fell back to basic mode (None if it didn't)
+        self.enhanced_fallback_reason: Optional[str] = None
 
         if self._is_windows:
             try:
@@ -52,6 +54,21 @@ class AspenPlusWrapper:
         else:
             logger.warning("Not running on Windows - Aspen Plus connection unavailable")
             self.win32com = None
+
+    @property
+    def mode(self) -> str:
+        """Interface actually in use: "enhanced" or "basic"."""
+        return "enhanced" if self.simulation else "basic"
+
+    @property
+    def current_file(self) -> Optional[str]:
+        """Path of the successfully opened simulation file, or None."""
+        return self._current_file
+
+    @property
+    def is_loaded(self) -> bool:
+        """True only after a simulation file was opened successfully (and not closed)."""
+        return self._current_file is not None
 
     def connect(self) -> bool:
         """
@@ -81,7 +98,14 @@ class AspenPlusWrapper:
 
         Returns:
             bool: True if file opened successfully
+
+        If the enhanced interface cannot be used, the file is opened in basic mode
+        and the reason is kept in ``enhanced_fallback_reason``; check ``mode``.
         """
+        self.enhanced_fallback_reason = None
+        if use_enhanced and not (self._is_windows and self.win32com):
+            self.enhanced_fallback_reason = "pywin32/Windows not available"
+
         if use_enhanced and self._is_windows and self.win32com:
             try:
                 working_dir = os.path.dirname(os.path.abspath(filepath))
@@ -102,6 +126,7 @@ class AspenPlusWrapper:
                 return True
             except Exception as e:
                 logger.warning(f"Failed to use enhanced interface, falling back to basic: {e}")
+                self.enhanced_fallback_reason = f"{type(e).__name__}: {e}"
                 use_enhanced = False
 
         if not use_enhanced:
@@ -114,6 +139,8 @@ class AspenPlusWrapper:
                 logger.info(f"Opened file: {filepath}")
                 return True
             except Exception as e:
+                # The document's state is unknown now - don't report a file as loaded
+                self._current_file = None
                 logger.error(f"Failed to open file {filepath}: {e}")
                 raise
 

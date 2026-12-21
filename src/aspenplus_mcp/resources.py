@@ -20,4 +20,6 @@ def register_resources(mcp: MCPServer, aspen: AspenPlusWrapper) -> None:
     )
     async def simulation_status() -> str:
         """Current status of the Aspen Plus simulation."""
-        return "Simulation loaded and ready" if aspen.aspen else "No simulation loaded"
+        if not aspen.is_loaded:
+            return "No simulation loaded"
+        return f"Simulation loaded and ready ({aspen.mode} mode): {aspen.current_file}"

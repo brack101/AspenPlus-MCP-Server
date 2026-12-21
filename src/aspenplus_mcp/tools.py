@@ -47,8 +47,18 @@ def register_tools(mcp: MCPServer, aspen: AspenPlusWrapper) -> None:
     ) -> str:
         """Open an Aspen Plus simulation file (.bkp or .apw)"""
         _call("open_simulation", aspen.open_file, filepath, use_enhanced)
-        mode = "enhanced" if use_enhanced else "basic"
-        return f"Successfully opened simulation ({mode} mode): {filepath}"
+        # Report the mode actually in use: the wrapper falls back to basic mode
+        # when the enhanced interface cannot be initialised.
+        mode = aspen.mode
+        message = f"Successfully opened simulation ({mode} mode): {filepath}"
+        if use_enhanced and mode != "enhanced":
+            reason = aspen.enhanced_fallback_reason or "unknown reason"
+            message += (
+                f". WARNING: enhanced interface unavailable ({reason}); fell back to basic mode,"
+                " so place_block, delete_block, place_stream, connect_stream and"
+                " save_simulation will not work"
+            )
+        return message
 
     @mcp.tool()
     async def run_simulation() -> str:

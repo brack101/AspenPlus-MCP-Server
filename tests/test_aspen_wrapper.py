@@ -228,3 +228,100 @@ def test_stdout_restored_after_vendored_call(opened):
     opened.place_block("B1", "Mixer")
 
     assert sys.stdout is stdout
+
+
+# --- Mode / loaded state (regression tests) --------------------------------
+
+
+class FakeArchiveDocument(FakeDocument):
+    """Basic-mode document: InitFromArchive2 succeeds unless told to fail."""
+
+    def __init__(self, fail: bool = False) -> None:
+        super().__init__()
+        self.fail = fail
+        self.opened: list[str] = []
+
+    def InitFromArchive2(self, path: str) -> None:
+        if self.fail:
+            raise OSError("file not found")
+        self.opened.append(path)
+
+
+class BrokenSimulation:
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("Apwn.Document dispatch failed")
+
+
+def basic_capable(wrapper: AspenPlusWrapper, fail: bool = False) -> FakeArchiveDocument:
+    """Give the wrapper a win32com whose Dispatch returns a fake document."""
+    doc = FakeArchiveDocument(fail)
+    wrapper.win32com = types.SimpleNamespace(Dispatch=lambda name: doc)
+    return doc
+
+
+def test_new_wrapper_is_not_loaded(wrapper):
+    assert (wrapper.is_loaded, wrapper.mode, wrapper.current_file) == (False, "basic", None)
+
+
+def test_enhanced_open_sets_mode_and_loaded(wrapper, sim_file):
+    wrapper.open_file(sim_file, use_enhanced=True)
+
+    assert (wrapper.mode, wrapper.is_loaded, wrapper.current_file) == ("enhanced", True, sim_file)
+    assert wrapper.enhanced_fallback_reason is None
+
+
+def test_enhanced_failure_falls_back_to_basic_and_keeps_reason(
+    wrapper, fake_library, sim_file, monkeypatch
+):
+    monkeypatch.setattr(fake_library, "Simulation", BrokenSimulation)
+    doc = basic_capable(wrapper)
+
+    assert wrapper.open_file(sim_file, use_enhanced=True) is True
+
+    assert wrapper.mode == "basic"
+    assert wrapper.enhanced_fallback_reason == "RuntimeError: Apwn.Document dispatch failed"
+    assert (wrapper.is_loaded, wrapper.current_file) == (True, sim_file)
+    assert doc.opened == [sim_file]
+    with pytest.raises(RuntimeError, match="Enhanced interface not available"):
+        wrapper.place_block("B1", "Mixer")
+
+
+def test_fallback_reason_cleared_on_next_successful_enhanced_open(
+    wrapper, fake_library, sim_file, monkeypatch
+):
+    monkeypatch.setattr(fake_library, "Simulation", BrokenSimulation)
+    basic_capable(wrapper)
+    wrapper.open_file(sim_file, use_enhanced=True)
+    monkeypatch.setattr(fake_library, "Simulation", FakeSimulation)
+
+    wrapper.open_file(sim_file, use_enhanced=True)
+
+    assert (wrapper.mode, wrapper.enhanced_fallback_reason) == ("enhanced", None)
+
+
+def test_failed_basic_open_is_not_loaded(wrapper, sim_file):
+    basic_capable(wrapper, fail=True)
+
+    with pytest.raises(OSError, match="file not found"):
+        wrapper.open_file(sim_file)
+
+    assert wrapper.aspen is not None  # COM document exists from connect() ...
+    assert wrapper.is_loaded is False  # ... but no file is loaded
+    assert wrapper.current_file is None
+
+
+def test_failed_open_after_successful_open_is_not_loaded(wrapper, sim_file):
+    doc = basic_capable(wrapper)
+    wrapper.open_file(sim_file)
+    doc.fail = True
+
+    with pytest.raises(OSError):
+        wrapper.open_file(sim_file + ".missing")
+
+    assert wrapper.is_loaded is False
+
+
+def test_close_resets_mode_and_loaded(opened):
+    opened.close()
+
+    assert (opened.mode, opened.is_loaded, opened.current_file) == ("basic", False, None)
