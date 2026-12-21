@@ -325,3 +325,16 @@ def test_close_resets_mode_and_loaded(opened):
     opened.close()
 
     assert (opened.mode, opened.is_loaded, opened.current_file) == ("basic", False, None)
+
+
+def test_enhanced_open_without_pywin32_raises_instead_of_silent_success(fake_library, sim_file):
+    """Without Windows/pywin32 neither open path used to run and open_file
+    returned None, so the tool reported success (regression test)."""
+    w = AspenPlusWrapper()
+    w._is_windows = False
+    w.win32com = None
+
+    with pytest.raises(RuntimeError, match="pywin32 not available"):
+        w.open_file(sim_file, use_enhanced=True)
+
+    assert w.is_loaded is False

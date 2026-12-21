@@ -104,7 +104,10 @@ class AspenPlusWrapper:
         """
         self.enhanced_fallback_reason = None
         if use_enhanced and not (self._is_windows and self.win32com):
+            # Go through the basic path, which raises a clear error without pywin32
+            # (previously neither branch ran and the open was reported as successful)
             self.enhanced_fallback_reason = "pywin32/Windows not available"
+            use_enhanced = False
 
         if use_enhanced and self._is_windows and self.win32com:
             try:
