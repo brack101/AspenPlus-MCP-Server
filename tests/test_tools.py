@@ -206,15 +206,80 @@ async def test_lists_status_resource(client: Client):
     assert resources[0].mime_type == "text/plain"
 
 
-@pytest.mark.parametrize(
-    ("loaded", "expected"),
-    [(False, "No simulation loaded"), (True, "Simulation loaded and ready")],
-)
-async def test_status_resource_reflects_wrapper_state(
-    client: Client, fake_aspen: FakeAspen, loaded, expected
-):
-    fake_aspen.aspen = object() if loaded else None
-
+async def status(client: Client) -> str:
     result = await client.read_resource("simulation://status")
+    [content] = result.contents
+    return content.text
 
-    assert [c.text for c in result.contents] == [expected]
+
+async def test_status_resource_before_open(client: Client):
+    assert await status(client) == "No simulation loaded"
+
+
+@pytest.mark.parametrize("use_enhanced", [False, True])
+async def test_status_resource_after_open(client: Client, use_enhanced):
+    await client.call_tool(
+        "open_simulation", {"filepath": "C:/sim/a.bkp", "use_enhanced": use_enhanced}
+    )
+
+    mode = "enhanced" if use_enhanced else "basic"
+    assert await status(client) == f"Simulation loaded and ready ({mode} mode): C:/sim/a.bkp"
+
+
+async def test_status_resource_after_close(client: Client):
+    await client.call_tool("open_simulation", {"filepath": "C:/sim/a.bkp"})
+    await client.call_tool("close_simulation", {})
+
+    assert await status(client) == "No simulation loaded"
+
+
+async def test_status_resource_after_failed_open(client: Client, fake_aspen: FakeAspen):
+    """A failed open must not be reported as loaded, even though the wrapper
+    may already hold a COM document (regression test)."""
+    fake_aspen.aspen = object()  # COM document exists from connect()
+    fake_aspen.errors["open_file"] = OSError("file not found")
+
+    result = await client.call_tool("open_simulation", {"filepath": "C:/missing.bkp"})
+
+    assert result.is_error
+    assert await status(client) == "No simulation loaded"
+
+
+# --- Enhanced-mode fallback ----------------------------------------------
+
+
+async def test_open_reports_fallback_to_basic_mode(client: Client, fake_aspen: FakeAspen):
+    """If the enhanced interface can't be initialised, the reply must say basic
+    mode and why, not claim enhanced mode (regression test)."""
+    fake_aspen.enhanced_unavailable = "ImportError: no Simulation"
+
+    result = await client.call_tool(
+        "open_simulation", {"filepath": "C:/sim/a.bkp", "use_enhanced": True}
+    )
+
+    assert not result.is_error
+    text = text_of(result)
+    assert text.startswith("Successfully opened simulation (basic mode): C:/sim/a.bkp")
+    assert "enhanced interface unavailable (ImportError: no Simulation)" in text
+    assert "enhanced mode" not in text
+    assert await status(client) == "Simulation loaded and ready (basic mode): C:/sim/a.bkp"
+
+
+async def test_run_reports_warnings(client: Client, fake_aspen: FakeAspen):
+    fake_aspen.returns["run_simulation"] = "warnings"
+
+    result = await client.call_tool("run_simulation", {})
+
+    assert result.is_error is False
+    assert result.content[0].text.startswith("Simulation completed with warnings (no errors)")
+
+
+async def test_run_with_errors_is_tool_error(client: Client, fake_aspen: FakeAspen):
+    fake_aspen.errors["run_simulation"] = RuntimeError(
+        "Aspen Plus run completed with errors (run status 9). See the Control Panel"
+    )
+
+    result = await client.call_tool("run_simulation", {})
+
+    assert result.is_error is True
+    assert "completed with errors (run status 9)" in result.content[0].text

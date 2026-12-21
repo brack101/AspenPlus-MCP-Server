@@ -17,6 +17,8 @@ class FakeAspen:
     - ``threads``: thread id for each call (to check COM thread affinity)
     - ``returns``: per-method return values (default: True)
     - ``errors``: per-method exceptions to raise
+    - ``enhanced_unavailable``: if set, open_file(use_enhanced=True) falls back to
+      basic mode with this string as the reason (like the real wrapper)
     """
 
     def __init__(self) -> None:
@@ -25,6 +27,14 @@ class FakeAspen:
         self.threads: list[int] = []
         self.returns: dict[str, Any] = {}
         self.errors: dict[str, Exception] = {}
+        self.mode = "basic"
+        self.current_file: str | None = None
+        self.enhanced_fallback_reason: str | None = None
+        self.enhanced_unavailable: str | None = None
+
+    @property
+    def is_loaded(self) -> bool:
+        return self.current_file is not None
 
     def _record(self, method: str, *args: Any) -> Any:
         self.calls.append((method, args))
@@ -34,10 +44,24 @@ class FakeAspen:
         return self.returns.get(method, True)
 
     def open_file(self, filepath: str, use_enhanced: bool = False) -> bool:
-        return self._record("open_file", filepath, use_enhanced)
+        self.enhanced_fallback_reason = None
+        try:
+            result = self._record("open_file", filepath, use_enhanced)
+        except Exception:
+            self.current_file = None
+            raise
+        if use_enhanced and self.enhanced_unavailable:
+            self.enhanced_fallback_reason = self.enhanced_unavailable
+            use_enhanced = False
+        self.mode = "enhanced" if use_enhanced else "basic"
+        self.current_file = filepath
+        return result
 
     def close(self) -> None:
-        return self._record("close")
+        result = self._record("close")
+        self.mode = "basic"
+        self.current_file = None
+        return result
 
     def run_simulation(self) -> bool:
         return self._record("run_simulation")

@@ -61,7 +61,7 @@ The server communicates via stdio and is normally started by the MCP client (see
 
 #### Basic Mode Tools
 - `open_simulation` - Open an Aspen Plus simulation file (set `use_enhanced: false`)
-- `run_simulation` - Run the current simulation
+- `run_simulation` - Run the current simulation (returns an error if Aspen reports that the run completed with errors; warnings are reported)
 - `get_value` - Get a value from the simulation using a node path
 - `set_value` - Set a value in the simulation
 - `close_simulation` - Close the current simulation
@@ -77,7 +77,7 @@ The server communicates via stdio and is normally started by the MCP client (see
 
 ```
 # Stream temperature
-\\Data\\Streams\\S1\\Output\\TEMP_OUT\\MIXED\\MIXED
+\\Data\\Streams\\S1\\Output\\TEMP_OUT\\MIXED
 
 # Block parameter
 \\Data\\Blocks\\B1\\Input\\TEMP
@@ -172,7 +172,7 @@ Add to your Claude Desktop config file (Settings → Developer → Edit Config):
 open_simulation(filepath="C:/simulations/myprocess.bkp", use_enhanced=False)
 
 # Read stream temperature
-get_value(path="\\Data\\Streams\\S1\\Output\\TEMP_OUT\\MIXED\\MIXED")
+get_value(path="\\Data\\Streams\\S1\\Output\\TEMP_OUT\\MIXED")
 
 # Set feed temperature
 set_value(path="\\Data\\Streams\\FEED\\Input\\TEMP", value=25.0)

@@ -46,7 +46,7 @@ uv run black src/
 
 The project uses `win32com.client` (pywin32) to communicate with Aspen Plus via COM automation. Key concepts:
 
-- **Node Paths**: Aspen Plus uses tree-based paths to access data (e.g., `\\Data\\Streams\\S1\\Output\\TEMP_OUT\\MIXED\\MIXED`)
+- **Node Paths**: Aspen Plus uses tree-based paths to access data (e.g., `\\Data\\Streams\\S1\\Output\\TEMP_OUT\\MIXED`)
 - **COM Dispatch**: Connection established via `win32com.client.Dispatch("Apwn.Document")`
 - **File Formats**: Supports .bkp (backup) and .apw (work) files
 - **Dual Interface**:
