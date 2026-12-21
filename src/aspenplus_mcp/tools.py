@@ -62,8 +62,14 @@ def register_tools(mcp: MCPServer, aspen: AspenPlusWrapper) -> None:
 
     @mcp.tool()
     async def run_simulation() -> str:
-        """Run the current Aspen Plus simulation"""
-        _call("run_simulation", aspen.run_simulation)
+        """Run the current Aspen Plus simulation. Returns an error if Aspen reports that the
+        run completed with errors (e.g. a recycle or block that did not converge)."""
+        status = _call("run_simulation", aspen.run_simulation)
+        if status == "warnings":
+            return (
+                "Simulation completed with warnings (no errors). Check the warnings in the"
+                " Control Panel or the history (.his) file before relying on the results"
+            )
         return "Simulation completed successfully"
 
     @mcp.tool()

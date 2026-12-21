@@ -61,7 +61,7 @@ The server communicates via stdio and is normally started by the MCP client (see
 
 #### Basic Mode Tools
 - `open_simulation` - Open an Aspen Plus simulation file (set `use_enhanced: false`)
-- `run_simulation` - Run the current simulation
+- `run_simulation` - Run the current simulation (returns an error if Aspen reports that the run completed with errors; warnings are reported)
 - `get_value` - Get a value from the simulation using a node path
 - `set_value` - Set a value in the simulation
 - `close_simulation` - Close the current simulation

@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from aspenplus_mcp.aspen_wrapper import AspenPlusWrapper
+from aspenplus_mcp.aspen_wrapper import RUN_STATUS_NODE, AspenPlusWrapper
 
 
 class FakeNode:
@@ -47,6 +47,7 @@ class FakeSimulation:
         print("The Aspen is active now.")
         self.AspenSimulation = FakeDocument()
         self.calls: list[tuple[str, tuple[Any, ...]]] = []
+        self.run_status: Any = 8  # what Aspen writes to RUN_STATUS_NODE on a run
 
     def _noisy(self, name: str, *args: Any) -> None:
         print(f"{name} {args}")
@@ -58,6 +59,7 @@ class FakeSimulation:
 
     def EngineRun(self) -> None:
         self._noisy("EngineRun")
+        self.AspenSimulation.Tree.nodes[RUN_STATUS_NODE] = FakeNode(self.run_status)
 
     def BlockPlace(self, *args: Any) -> None:
         self._noisy("BlockPlace", *args)
@@ -300,14 +302,15 @@ def test_fallback_reason_cleared_on_next_successful_enhanced_open(
 
 
 def test_failed_basic_open_is_not_loaded(wrapper, sim_file):
-    basic_capable(wrapper, fail=True)
+    doc = basic_capable(wrapper, fail=True)
 
     with pytest.raises(OSError, match="file not found"):
         wrapper.open_file(sim_file)
 
-    assert wrapper.aspen is not None  # COM document exists from connect() ...
-    assert wrapper.is_loaded is False  # ... but no file is loaded
+    assert wrapper.is_loaded is False
     assert wrapper.current_file is None
+    assert doc.closed is True  # the failed document is discarded ...
+    assert wrapper.aspen is None  # ... not kept for the next open
 
 
 def test_failed_open_after_successful_open_is_not_loaded(wrapper, sim_file):
@@ -527,3 +530,177 @@ def test_close_frees_document_kept_alive_by_reference_cycle(
         assert doc_ref() is None
     finally:
         gc.enable()
+
+
+# --- A failed open must not break later opens (found on Aspen Plus V14) ------
+
+
+def fresh_documents(wrapper: AspenPlusWrapper, *fail: bool) -> list[FakeArchiveDocument]:
+    """Dispatch returns a new document per call; the n-th fails InitFromArchive2 if fail[n]."""
+    docs = [FakeArchiveDocument(f) for f in fail]
+    it = iter(docs)
+    wrapper.win32com = types.SimpleNamespace(Dispatch=lambda name: next(it))
+    return docs
+
+
+def test_open_after_failed_open_uses_fresh_document(wrapper, sim_file):
+    """After a failed InitFromArchive2 Aspen refused every later file ("Unable to
+    open file") until close_simulation was called."""
+    bad, good = fresh_documents(wrapper, True, False)
+    with pytest.raises(OSError):
+        wrapper.open_file(sim_file + ".broken")
+
+    assert wrapper.open_file(sim_file) is True
+
+    assert bad.closed is True
+    assert wrapper.aspen is good
+    assert good.opened == [sim_file]
+    assert (wrapper.is_loaded, wrapper.current_file) == (True, sim_file)
+
+
+def test_open_after_failed_reopen_uses_fresh_document(wrapper, sim_file):
+    first, second = fresh_documents(wrapper, False, False)
+    wrapper.open_file(sim_file)
+    first.fail = True
+    with pytest.raises(OSError):
+        wrapper.open_file(sim_file + ".broken")
+
+    wrapper.open_file(sim_file)
+
+    assert first.closed is True
+    assert wrapper.aspen is second
+    assert second.opened == [sim_file]
+
+
+def test_failed_enhanced_open_releases_library_document(
+    class_doc_wrapper, class_doc_library, sim_file
+):
+    """The library's document can be left half-open by a failed file; it must not be
+    reused by the basic fallback or the next enhanced open."""
+    import_doc = class_doc_library.cls.AspenSimulation
+    import_doc.fail = True
+
+    class_doc_wrapper.open_file(sim_file, use_enhanced=True)  # falls back to basic
+
+    assert class_doc_wrapper.mode == "basic"
+    assert "file not found" in class_doc_wrapper.enhanced_fallback_reason
+    assert import_doc.closed is True
+    assert class_doc_library.cls.AspenSimulation is None
+    assert class_doc_wrapper.aspen is not import_doc
+
+    class_doc_wrapper.open_file(sim_file, use_enhanced=True)
+
+    assert class_doc_wrapper.mode == "enhanced"
+    [fresh] = class_doc_library.created
+    assert class_doc_wrapper.aspen is fresh
+
+
+def test_enhanced_open_while_enhanced_open_uses_fresh_document(
+    class_doc_wrapper, class_doc_library, sim_file
+):
+    class_doc_wrapper.open_file(sim_file, use_enhanced=True)
+    old = class_doc_wrapper.aspen
+
+    class_doc_wrapper.open_file(sim_file, use_enhanced=True)
+
+    assert old.closed is True
+    [fresh] = class_doc_library.created
+    assert class_doc_wrapper.aspen is fresh
+    assert class_doc_wrapper.mode == "enhanced"
+
+
+def test_basic_open_while_enhanced_open_leaves_enhanced_mode(class_doc_wrapper, sim_file):
+    class_doc_wrapper.open_file(sim_file, use_enhanced=True)
+    enhanced_doc = class_doc_wrapper.aspen
+
+    class_doc_wrapper.open_file(sim_file)
+
+    assert enhanced_doc.closed is True
+    assert class_doc_wrapper.mode == "basic"
+    assert class_doc_wrapper.aspen is not enhanced_doc
+    assert class_doc_wrapper.aspen.opened == [sim_file]
+
+
+# --- run_simulation checks how the run completed (found on Aspen Plus V14) ---
+
+
+class RunDocument(FakeArchiveDocument):
+    """Basic document whose Engine.Run2 writes ``status`` to RUN_STATUS_NODE, like Aspen."""
+
+    def __init__(self, status: Any) -> None:
+        super().__init__()
+        self.Tree = DictValueTree()
+        self.status = status
+        self.Engine = types.SimpleNamespace(Run2=self._run)
+
+    def _run(self) -> None:
+        if self.status is not None:
+            self.Tree.values[RUN_STATUS_NODE] = self.status
+
+
+class DictValueTree:
+    """FindNode returns None for paths without a value (like Aspen before a run)."""
+
+    def __init__(self) -> None:
+        self.values: dict[str, Any] = {}
+
+    def FindNode(self, path: str):
+        return FakeNode(self.values[path]) if path in self.values else None
+
+
+def open_with_run_status(wrapper: AspenPlusWrapper, sim_file: str, status: Any) -> RunDocument:
+    doc = RunDocument(status)
+    wrapper.win32com = types.SimpleNamespace(Dispatch=lambda name: doc)
+    wrapper.open_file(sim_file)
+    return doc
+
+
+@pytest.mark.parametrize(("code", "expected"), [(8, "ok"), (10, "warnings")])
+def test_run_reports_normal_and_warning_completion(wrapper, sim_file, code, expected):
+    open_with_run_status(wrapper, sim_file, code)
+
+    assert wrapper.run_simulation() == expected
+    assert wrapper.last_run_status == expected
+
+
+@pytest.mark.parametrize(
+    ("code", "message"),
+    [
+        (9, "Aspen Plus run completed with errors (run status 9)"),
+        (None, "Aspen Plus run produced no run status"),
+        (11, "Aspen Plus run did not complete normally (run status 11;"),
+    ],
+)
+def test_run_with_errors_raises(wrapper, sim_file, code, message):
+    """Engine.Run2 returns normally when the run has errors (e.g. an unconverged
+    recycle); this used to be reported as "Simulation completed successfully"."""
+    open_with_run_status(wrapper, sim_file, code)
+
+    with pytest.raises(RuntimeError) as exc:
+        wrapper.run_simulation()
+
+    assert str(exc.value).startswith(message)
+    assert ".his" in str(exc.value)
+    assert wrapper.last_run_status is None
+
+
+def test_failed_run_clears_previous_run_status(wrapper, sim_file):
+    doc = open_with_run_status(wrapper, sim_file, 8)
+    wrapper.run_simulation()
+    doc.status = 9
+
+    with pytest.raises(RuntimeError):
+        wrapper.run_simulation()
+
+    assert wrapper.last_run_status is None
+
+
+@pytest.mark.parametrize(("code", "expected"), [(8, "ok"), (10, "warnings"), (9, None)])
+def test_enhanced_run_checks_status_too(opened, code, expected):
+    opened.simulation.run_status = code
+
+    if expected is None:
+        with pytest.raises(RuntimeError, match="completed with errors"):
+            opened.run_simulation()
+    else:
+        assert opened.run_simulation() == expected

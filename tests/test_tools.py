@@ -263,3 +263,23 @@ async def test_open_reports_fallback_to_basic_mode(client: Client, fake_aspen: F
     assert "enhanced interface unavailable (ImportError: no Simulation)" in text
     assert "enhanced mode" not in text
     assert await status(client) == "Simulation loaded and ready (basic mode): C:/sim/a.bkp"
+
+
+async def test_run_reports_warnings(client: Client, fake_aspen: FakeAspen):
+    fake_aspen.returns["run_simulation"] = "warnings"
+
+    result = await client.call_tool("run_simulation", {})
+
+    assert result.is_error is False
+    assert result.content[0].text.startswith("Simulation completed with warnings (no errors)")
+
+
+async def test_run_with_errors_is_tool_error(client: Client, fake_aspen: FakeAspen):
+    fake_aspen.errors["run_simulation"] = RuntimeError(
+        "Aspen Plus run completed with errors (run status 9). See the Control Panel"
+    )
+
+    result = await client.call_tool("run_simulation", {})
+
+    assert result.is_error is True
+    assert "completed with errors (run status 9)" in result.content[0].text

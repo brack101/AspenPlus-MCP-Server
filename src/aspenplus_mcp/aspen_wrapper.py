@@ -13,6 +13,16 @@ logger = logging.getLogger(__name__)
 # Class attribute of the vendored aspen_interface.Simulation holding its COM document
 _CLASS_DOC = "AspenSimulation"
 
+# Completion status of the last run. Engine.Run2 does not raise when the run itself
+# has errors, so it has to be read from the results tree. Values seen on Aspen Plus
+# V14: 8 = normal completion, 9 = completed with errors (e.g. a recycle that did not
+# converge), 10 = completed with warnings. PER_ERROR is not usable for this: it was
+# 1 for a clean run (an information message) as well.
+RUN_STATUS_NODE = "\\Data\\Results Summary\\Run-Status\\Output\\UOSSTAT2"
+RUN_STATUS_OK = 8
+RUN_STATUS_ERRORS = 9
+RUN_STATUS_WARNINGS = 10
+
 
 @contextmanager
 def _isolated_vendored_call() -> Iterator[None]:
@@ -45,6 +55,8 @@ class AspenPlusWrapper:
         self._working_directory = None
         # Why the last open_file(use_enhanced=True) fell back to basic mode (None if it didn't)
         self.enhanced_fallback_reason: Optional[str] = None
+        # Outcome of the last successful run_simulation(): "ok" or "warnings"
+        self.last_run_status: Optional[str] = None
 
         if self._is_windows:
             try:
@@ -107,6 +119,7 @@ class AspenPlusWrapper:
         and the reason is kept in ``enhanced_fallback_reason``; check ``mode``.
         """
         self.enhanced_fallback_reason = None
+        self.last_run_status = None
         if use_enhanced and not (self._is_windows and self.win32com):
             # Go through the basic path, which raises a clear error without pywin32
             # (previously neither branch ran and the open was reported as successful)
@@ -114,16 +127,20 @@ class AspenPlusWrapper:
             use_enhanced = False
 
         if use_enhanced and self._is_windows and self.win32com:
-            if self.aspen is not None and self.simulation is None:
-                # A basic-mode document is open; it would otherwise be orphaned (and keep
-                # an AspenPlus.exe process and a license alive) once self.aspen is replaced
+            if self.aspen is not None:
+                # Start from a clean state: an open basic-mode document would otherwise be
+                # orphaned (keeping an AspenPlus.exe process and a license alive), and an
+                # open enhanced document is released so a fresh one is used below
                 self.close()
+            simulation_class = None
             try:
                 working_dir = os.path.dirname(os.path.abspath(filepath))
                 filename = os.path.basename(filepath)
                 with _isolated_vendored_call():
                     # Importing creates the COM dispatch (class attribute), so it is isolated too
                     from .aspen_interface import Simulation
+
+                    simulation_class = Simulation
 
                     if _CLASS_DOC in vars(Simulation) and Simulation.AspenSimulation is None:
                         # Released by close(): the library creates its document only once,
@@ -145,9 +162,15 @@ class AspenPlusWrapper:
             except Exception as e:
                 logger.warning(f"Failed to use enhanced interface, falling back to basic: {e}")
                 self.enhanced_fallback_reason = f"{type(e).__name__}: {e}"
+                # The library's document may have failed mid-open; don't reuse it
+                self._discard_enhanced_document(simulation_class)
                 use_enhanced = False
 
         if not use_enhanced:
+            if self.simulation is not None:
+                # An enhanced document is open; opening another file on it in basic mode
+                # would leave mode == "enhanced" and the library pointing at the new file
+                self.close()
             if not self.aspen:
                 self.connect()
 
@@ -157,10 +180,41 @@ class AspenPlusWrapper:
                 logger.info(f"Opened file: {filepath}")
                 return True
             except Exception as e:
-                # The document's state is unknown now - don't report a file as loaded
+                # After a failed InitFromArchive2 the document refuses every later file
+                # ("Unable to open file", seen on Aspen Plus V14), so discard it; the next
+                # open connects a fresh one
                 self._current_file = None
+                self._discard_document()
                 logger.error(f"Failed to open file {filepath}: {e}")
                 raise
+
+    def _discard_document(self) -> None:
+        """Close and drop the basic-mode COM document (errors are only logged)."""
+        if self.aspen is None:
+            return
+        try:
+            self.aspen.Close()
+        except Exception as e:
+            logger.warning(f"Error closing discarded Aspen Plus document: {e}")
+        finally:
+            self.aspen = None
+            gc.collect()
+
+    def _discard_enhanced_document(self, simulation_class: Any) -> None:
+        """Release the vendored library's document after a failed enhanced open."""
+        self.simulation = None
+        self.aspen = None
+        if simulation_class is None or _CLASS_DOC not in vars(simulation_class):
+            return
+        doc = getattr(simulation_class, _CLASS_DOC)
+        if doc is not None:
+            try:
+                doc.Close()
+            except Exception as e:
+                logger.warning(f"Error closing discarded Aspen Plus document: {e}")
+            # open_file() creates a fresh document for the next enhanced open
+            setattr(simulation_class, _CLASS_DOC, None)
+        gc.collect()
 
     def close(self):
         """Close the Aspen Plus connection."""
@@ -198,35 +252,66 @@ class AspenPlusWrapper:
 
         self._current_file = None
         self._working_directory = None
+        self.last_run_status = None
 
-    def run_simulation(self) -> bool:
+    def run_simulation(self) -> str:
         """
-        Run the current simulation.
+        Run the current simulation and check how the run completed.
 
         Returns:
-            bool: True if simulation ran successfully
+            str: "ok" (normal completion) or "warnings" (completed with warnings)
+
+        Raises:
+            RuntimeError: if the run completed with errors or without a normal status.
+            Engine.Run2 itself does not raise for those, so the status is read from
+            the results tree (RUN_STATUS_NODE).
         """
+        self.last_run_status = None
         if self.simulation:
             try:
                 with _isolated_vendored_call():
                     self.simulation.EngineRun()
-                logger.info("Simulation completed (enhanced interface)")
-                return True
+            except Exception as e:
+                logger.error(f"Simulation failed: {e}")
+                raise
+        else:
+            if not self.aspen:
+                raise RuntimeError("No Aspen Plus file is open")
+            try:
+                # Run simulation with engine 2 (recommended for automation)
+                self.aspen.Engine.Run2()
             except Exception as e:
                 logger.error(f"Simulation failed: {e}")
                 raise
 
-        if not self.aspen:
-            raise RuntimeError("No Aspen Plus file is open")
+        status = self._check_run_status()
+        self.last_run_status = status
+        logger.info(f"Simulation completed ({status})")
+        return status
 
-        try:
-            # Run simulation with engine 2 (recommended for automation)
-            self.aspen.Engine.Run2()
-            logger.info("Simulation completed")
-            return True
-        except Exception as e:
-            logger.error(f"Simulation failed: {e}")
-            raise
+    def _check_run_status(self) -> str:
+        """Map the run status code to "ok"/"warnings", raise for anything else."""
+        node = self.aspen.Tree.FindNode(RUN_STATUS_NODE)
+        code = None if node is None else node.Value
+        if code == RUN_STATUS_OK:
+            return "ok"
+        if code == RUN_STATUS_WARNINGS:
+            return "warnings"
+        hint = (
+            "See the Control Panel or the run's history (.his) file for the messages; "
+            "values read with get_value may be unconverged or incomplete."
+        )
+        if code == RUN_STATUS_ERRORS:
+            message = f"Aspen Plus run completed with errors (run status {code}). {hint}"
+        elif code is None:
+            message = f"Aspen Plus run produced no run status (no results available). {hint}"
+        else:
+            message = (
+                f"Aspen Plus run did not complete normally (run status {code}; "
+                f"{RUN_STATUS_OK} = normal, {RUN_STATUS_WARNINGS} = warnings only). {hint}"
+            )
+        logger.error(message)
+        raise RuntimeError(message)
 
     def _find_node(self, path: str) -> Any:
         """FindNode returns None for an unknown path; turn that into a clear error
